@@ -1,0 +1,421 @@
+# Microservice Failure Prediction System
+
+A production-grade microservice observability platform with ML-powered failure prediction, real-time health monitoring, statistical anomaly detection, persistent metric storage, and automated alert emails.
+
+![Python](https://img.shields.io/badge/Python-3.12-blue?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green?logo=fastapi)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
+![XGBoost](https://img.shields.io/badge/XGBoost-Classifier-orange)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-Time--Series-003B57?logo=sqlite)
+![License](https://img.shields.io/badge/License-MIT-lightgrey)
+
+---
+
+## Overview
+
+This project simulates a production microservices environment and applies machine learning to predict service failures before they happen. Three independent FastAPI microservices (Payment, Order, Notification) expose real OS telemetry via `psutil` — actual CPU, memory usage, and measured request latency — that is collected every 5 seconds, written to a SQLite time-series database, fed into a trained XGBoost classifier, and visualised on a live React dashboard with automatic alert escalation and email notifications.
+
+The system answers a real engineering question: **given current CPU, memory, latency, request rate, and error rate — will this service fail in the next observation window?**
+
+---
+
+## Architecture
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                        React Dashboard  :5173                        │
+│    Live cards · 4 chart views · Model info · Anomaly feed · Alerts  │
+└──────────────┬──────────────────────────────┬────────────────────────┘
+               │  Vite proxy                  │  Vite proxy
+               ▼                              ▼
+┌──────────────────────────┐    ┌─────────────────────────────┐
+│   Prediction API  :8004  │    │   Collector API     :8005   │
+│                          │    │                             │
+│  POST /predict           │    │  GET  /history              │
+│  POST /predict/batch     │    │  GET  /anomalies            │
+│  GET  /feature-importance│    │  GET  /summary              │
+│  GET  /model-info        │    │  GET  /db-stats             │
+│  GET  /alert-config      │    │  POST /cleanup              │
+│  POST /alert/test        │    │                             │
+│  (XGBoost .pkl)          │    │  SQLite: metrics.db         │
+└──────────────────────────┘    └──────────────┬──────────────┘
+                                               │ polls every 5s
+               ┌───────────────────────────────┼──────────────────┐
+               │                               │                  │
+               ▼                               ▼                  ▼
+  ┌────────────────────┐      ┌─────────────────────┐    ┌──────────────────────┐
+  │  Payment  svc :8001│      │  Order svc    :8002  │    │  Notification  :8003 │
+  │                    │      │                      │    │                      │
+  │  GET  /metrics     │      │  GET  /metrics       │    │  GET  /metrics       │
+  │  GET  /health      │      │  GET  /health        │    │  GET  /health        │
+  │  GET  /traces      │      │  GET  /traces        │    │  GET  /traces        │
+  │  POST /simulate_   │      │  POST /simulate_     │    │  POST /simulate_     │
+  │        failure     │      │        failure       │    │        failure       │
+  │  POST /reset       │      │  POST /reset         │    │  POST /reset         │
+  │                    │      │                      │    │                      │
+  │  psutil: real OS   │      │  psutil: real OS     │    │  psutil: real OS     │
+  │  metrics + tracing │      │  metrics + tracing   │    │  metrics + tracing   │
+  └────────────────────┘      └─────────────────────┘    └──────────────────────┘
+```
+
+**Request flow:**
+1. Dashboard polls `/metrics` on each service every 5 seconds
+2. Raw metrics are sent as a single batch to `/predict/batch` on the Prediction API
+3. XGBoost model returns failure probability, risk level (LOW / MEDIUM / HIGH), and root cause for all 3 services in one call
+4. If risk crosses MEDIUM/HIGH threshold, email alert fires in a background task
+5. Dashboard updates service cards, rolling charts, anomaly feed, and event log
+6. Collector independently writes all metrics to SQLite every 5 seconds
+7. Dashboard loads last 30 data points from SQLite on mount so charts are never empty
+8. Collector runs z-score anomaly detection on a rolling 20-point window per metric
+
+---
+
+## Tech Stack
+
+| Layer | Technology | Why this choice |
+|---|---|---|
+| Microservices | FastAPI + Uvicorn | Async, fast, auto OpenAPI docs |
+| Real telemetry | psutil | Actual OS CPU/memory instead of random numbers |
+| Request tracing | UUID middleware | X-Request-ID propagation like Google Dapper |
+| ML Model | XGBoost Classifier | Handles non-linear feature interactions; built-in feature importance |
+| ML Pipeline | scikit-learn, pandas, joblib | Training, evaluation, serialisation |
+| Time-series DB | SQLite | Zero-dependency persistent storage with indexed queries |
+| Anomaly detection | Z-score (rolling window) | Statistically principled, no extra dependencies |
+| Dashboard | React 19 + Recharts | Live visualisation with 4 chart views |
+| HTTP Client | Axios | Promise-based, interceptor support |
+| Build Tool | Vite | Fast HMR dev server with API proxy |
+| Containerisation | Docker + Docker Compose | One-command startup, healthchecks, depends_on |
+| Email alerts | smtplib + MIME | SMTP background tasks, no blocking |
+| Collector API | FastAPI on :8005 | History, anomalies, db-stats endpoints |
+
+---
+
+## ML Model
+
+### Why XGBoost?
+
+XGBoost was chosen over logistic regression and random forest for the following reasons:
+
+- **Non-linear feature interactions** — failure signals emerge from combinations of metrics (high CPU *and* high latency together are more predictive than either alone). Logistic regression cannot capture this without manual feature engineering.
+- **Handles class imbalance** — the dataset has ~20% failure samples. XGBoost's gradient boosting naturally up-weights minority class errors.
+- **Interpretable feature importance** — exposes `feature_importances_` which directly powers root cause analysis in the API.
+- **Fast inference** — sub-millisecond prediction latency for real-time monitoring.
+- **No feature scaling needed** — unlike SVM or KNN, tree-based models are scale-invariant.
+
+### Training Data
+
+| Property | Value |
+|---|---|
+| Total samples | 1,342 |
+| Healthy (label=0) | 1,077 (80.3%) |
+| Failure (label=1) | 265 (19.7%) |
+| Features | cpu, memory, latency, requests, error_rate |
+| Train / Test split | 80% / 20% (stratified) |
+
+### Model Evaluation
+
+| Metric | Healthy | Failure | Overall |
+|---|---|---|---|
+| Precision | 1.00 | 1.00 | 1.00 |
+| Recall | 1.00 | 1.00 | 1.00 |
+| F1 Score | 1.00 | 1.00 | 1.00 |
+| Accuracy | — | — | **100%** |
+
+**5-fold Cross-Validation F1: 1.00 ± 0.00**
+
+**Confusion Matrix:**
+```
+               Predicted Healthy   Predicted Failure
+Actual Healthy       216                  0
+Actual Failure         0                 53
+```
+
+> **Note on 100% accuracy:** Training data was synthetically generated with hard thresholds between healthy and failure states. The classes are perfectly separable in the error_rate dimension. In a real production system with noisy overlapping signals, a realistic target would be 85–95% F1. To improve: replace simulated service metrics with `psutil` data collected over days of real load and retrain.
+
+### Feature Importance
+
+| Rank | Feature | Importance |
+|---|---|---|
+| 1 | error_rate | 100% (dominant in synthetic data) |
+| 2–5 | cpu, memory, latency, requests | — |
+
+### Risk Thresholds
+
+```python
+if probability >= 0.8:    risk = "HIGH"    # immediate action required
+elif probability >= 0.5:  risk = "MEDIUM"  # investigation recommended
+else:                     risk = "LOW"     # normal operation
+```
+
+### Root Cause Analysis
+
+```
+memory   > 90%     →  Memory Saturation
+cpu      > 90%     →  CPU Overload
+error_rate > 10%   →  Error Spike
+latency  > 1000ms  →  Latency Surge
+else               →  Normal Operation
+```
+
+---
+
+## Features
+
+- **Real OS telemetry** — psutil CPU/memory instead of random numbers; latency from measured request duration
+- **Distributed request tracing** — `X-Request-ID` UUID generated on entry, propagated in response headers, logged per service (inspired by Google Dapper)
+- **Live metric polling** — dashboard fetches all 3 services every 5 seconds
+- **Batch ML inference** — single `/predict/batch` call replaces 3 separate predict calls
+- **Persistent time-series** — SQLite stores all metrics; charts pre-populate from history on page load
+- **Statistical anomaly detection** — z-score on rolling 20-point window per metric per service
+- **Flashing alert banner** — fires when any service crosses MEDIUM risk threshold
+- **Automated email alerts** — HTML email with metrics table sent via SMTP on risk escalation
+- **Smart alert deduplication** — email only fires when risk *changes*, not on every 5s poll
+- **Auto DB cleanup** — rows older than 7 days deleted hourly; VACUUM reclaims disk space
+- **4 chart views** — failure probability history, CPU/memory, latency, radar snapshot
+- **Model info panel** — accuracy, F1, precision, recall, CV score fetched from `/model-info`
+- **Feature importance chart** — bar chart from `/feature-importance` endpoint
+- **Failure simulation** — inject failure state and reset via dashboard buttons
+- **Full Docker Compose** — one command starts all 4 services with healthchecks and `depends_on`
+
+---
+
+## Project Structure
+
+```
+microservice-fail/
+├── services/
+│   ├── payment/           # FastAPI service — port 8001
+│   │   ├── app.py         # psutil metrics, X-Request-ID tracing, /simulate_failure
+│   │   ├── Dockerfile
+│   │   └── requirements.txt
+│   ├── order/             # FastAPI service — port 8002
+│   └── notification/      # FastAPI service — port 8003
+│
+├── api/
+│   ├── app.py             # Prediction API — port 8004
+│   │                      # /predict/batch, /feature-importance, /model-info
+│   │                      # /alert-config, /alert/test, SMTP email alerts
+│   ├── failure_predictor.pkl
+│   ├── model_meta.json    # accuracy, F1, confusion matrix (from train.py)
+│   ├── Dockerfile
+│   └── requirements.txt
+│
+├── model/
+│   ├── train.py           # XGBoost training + full evaluation metrics
+│   ├── test_model.py
+│   ├── final_dataset.csv  # 1342 labeled samples
+│   └── failure_predictor.pkl
+│
+├── collector/
+│   ├── collector.py       # Scrapes metrics → SQLite + anomaly detection
+│   │                      # FastAPI on :8005 for /history, /anomalies, /db-stats
+│   ├── metrics.db         # SQLite time-series (auto-created)
+│   └── requirements.txt
+│
+├── dashboard/
+│   ├── src/
+│   │   ├── App.jsx        # Live dashboard — charts, model info, anomaly feed
+│   │   └── main.jsx
+│   ├── vite.config.js     # Proxy routes to all 5 backend ports
+│   └── package.json
+│
+└── docker-compose.yml     # All 4 services + healthchecks + depends_on
+```
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- Docker + Docker Compose
+- Node.js 18+
+- Python 3.10+
+
+### 1. Clone the repo
+
+```bash
+git clone https://github.com/Gulshan77350/microservice-fail.git
+cd microservice-fail
+```
+
+### 2. Start all 4 services with Docker
+
+```bash
+docker-compose up --build
+```
+
+This starts and health-checks:
+- Payment service → `http://localhost:8001`
+- Order service → `http://localhost:8002`
+- Notification service → `http://localhost:8003`
+- Prediction API → `http://localhost:8004` *(waits for all 3 services to be healthy)*
+
+### 3. Start the metric collector
+
+```bash
+cd collector
+pip install -r requirements.txt
+python collector.py
+```
+
+Collector API + SQLite writer → `http://localhost:8005`
+
+### 4. Start the dashboard
+
+```bash
+cd dashboard
+npm install
+npm run dev
+```
+
+Dashboard → `http://localhost:5173`
+
+### 5. (Optional) Configure email alerts
+
+Edit `api/app.py`:
+
+```python
+SMTP_USER     = "your_gmail@gmail.com"
+SMTP_PASSWORD = "your_app_password"   # from myaccount.google.com/apppasswords
+```
+
+Then restart the prediction API container:
+```bash
+docker-compose restart prediction-api
+```
+
+---
+
+## API Reference
+
+### Prediction API (`localhost:8004`)
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/health` | API health + SMTP status |
+| POST | `/predict` | Single service prediction |
+| POST | `/predict/batch` | All services in one call |
+| GET | `/feature-importance` | XGBoost feature importances |
+| GET | `/model-info` | Algorithm, accuracy, F1, confusion matrix |
+| GET | `/alert-config` | Current recipients + SMTP status |
+| POST | `/alert-config/add` | Add email recipient |
+| POST | `/alert-config/remove` | Remove email recipient |
+| POST | `/alert-config/set` | Replace entire recipient list |
+| POST | `/alert/test` | Send test email to all recipients |
+
+**Swagger UI:** `http://localhost:8004/docs`
+
+#### Example — batch predict
+
+```bash
+curl -X POST http://localhost:8004/predict/batch \
+  -H "Content-Type: application/json" \
+  -d '[
+    {"service":"payment","metrics":{"cpu":75,"memory":68,"latency":320,"requests":1500,"error_rate":2.1}},
+    {"service":"order","metrics":{"cpu":92,"memory":95,"latency":1800,"requests":8000,"error_rate":15.0}}
+  ]'
+```
+
+```json
+{
+  "results": {
+    "payment": {"prediction":0,"failure_probability":0.031,"risk":"LOW","root_cause":"Normal Operation"},
+    "order":   {"prediction":1,"failure_probability":0.982,"risk":"HIGH","root_cause":"Error Spike"}
+  },
+  "count": 2
+}
+```
+
+### Microservice endpoints (`localhost:8001–8003`)
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/metrics` | Real psutil CPU, memory, latency, requests, error_rate |
+| GET | `/health` | Service name, version, uptime, dependencies |
+| GET | `/traces` | Last 20 requests with X-Request-ID and duration |
+| POST | `/simulate_failure` | Switch to failure mode (high-load metrics) |
+| POST | `/reset` | Return to healthy state |
+
+### Collector API (`localhost:8005`)
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/history?service=payment&limit=100` | Historical metrics from SQLite |
+| GET | `/anomalies?limit=50` | Recent z-score anomaly detections |
+| GET | `/summary` | Per-service averages (last 100 points) |
+| GET | `/db-stats` | DB file size, row counts, retention info |
+| POST | `/cleanup` | Manually delete rows older than retention window |
+| GET | `/health` | Collector status + total row count |
+
+**Swagger UI:** `http://localhost:8005/docs`
+
+---
+
+## Retrain the Model
+
+```bash
+cd model
+python train.py
+# Prints: accuracy, classification report, confusion matrix,
+#         5-fold CV scores, feature importances
+# Saves:  failure_predictor.pkl + model_meta.json
+
+# Copy updated files to api/
+cp failure_predictor.pkl ../api/failure_predictor.pkl
+cp model_meta.json       ../api/model_meta.json
+
+# Rebuild prediction API container
+docker-compose up --build prediction-api
+```
+
+---
+
+## Design Decisions
+
+**Why 3 separate microservices?**
+To simulate realistic service mesh topology. Payment → Order → Notification represents a common e-commerce dependency chain where failures cascade.
+
+**Why FastAPI over Flask?**
+Async support, automatic OpenAPI docs, Pydantic validation, and `BackgroundTasks` for non-blocking email alerts — all without extra libraries.
+
+**Why XGBoost over a neural network?**
+For tabular, 5-feature data, gradient boosting consistently outperforms neural networks and is far more interpretable. Feature importance directly explains predictions.
+
+**Why a separate Prediction API instead of embedding the model in each service?**
+Separation of concerns — the ML model can be updated and redeployed independently. One model serves all services without duplication.
+
+**Why SQLite over a dedicated time-series DB (InfluxDB/TimescaleDB)?**
+Zero infrastructure overhead. At 5s polling × 3 services = 51,840 rows/day × 7 days = ~363K rows max, SQLite handles this with room to spare. An indexed `(service, timestamp)` query returns in under 5ms.
+
+**Why Z-score anomaly detection over a threshold?**
+Static thresholds (e.g. "CPU > 80%") require manual tuning and produce false positives during normal load spikes. Z-score is adaptive — it flags metrics that deviate from *that service's own recent behaviour*, regardless of absolute value.
+
+**Why batch prediction instead of 3 separate calls?**
+Reduces HTTP round-trips from 3 to 1 per poll cycle. At 5s intervals over a day that's 51,840 → 17,280 fewer requests to the prediction API.
+
+---
+
+## Roadmap
+
+- [ ] Kubernetes deployment manifests (HPA for auto-scaling)
+- [ ] Prometheus metrics endpoint (`/metrics` in Prometheus format)
+- [ ] Grafana dashboard JSON export
+- [ ] SendGrid integration (richer email templates, delivery tracking)
+- [ ] Service dependency graph — visualise which service failures cascade
+- [ ] Model retraining pipeline — auto-retrain when new labeled data is collected
+- [ ] Multi-node simulation — run services on separate ports with different load profiles
+
+---
+
+## License
+
+MIT
+
+---
+
+## Author
+
+**Gulshan Kumar**
+Built as a machine learning + distributed systems project demonstrating real-time failure prediction, observability, and alerting in a microservices architecture.
