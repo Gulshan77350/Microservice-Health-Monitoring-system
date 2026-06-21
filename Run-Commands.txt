@@ -1,0 +1,14 @@
+Terminal 1 — All 4 services via Docker
+cd ~/Videos/ML-Resume/microservice-fail
+docker-compose down
+docker-compose up --build
+
+Terminal 2 — Collector + SQLite
+cd ~/Videos/ML-Resume/microservice-fail/collector
+source venv/bin/activate
+python collector.py
+
+
+Terminal 3 — Dashboard
+cd ~/Videos/ML-Resume/microservice-fail/dashboard
+npm run dev
